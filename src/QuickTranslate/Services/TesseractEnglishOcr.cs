@@ -1,6 +1,7 @@
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using QuickTranslate.Models;
 
 namespace QuickTranslate.Services;
 
@@ -11,9 +12,10 @@ internal static class TesseractEnglishOcr
     private const CallingConvention Cdecl = CallingConvention.Cdecl;
     private const int LstmOnly = 1;
     private const int SparseText = 11;
+    private const int TextLine = 2;
     private static readonly Lazy<byte[]> Model = new(LoadModel);
 
-    internal readonly record struct Reading(string Text, int Confidence);
+    internal readonly record struct Reading(RecognizedText Recognition, int Confidence);
 
     public static Reading? TryRecognize(Bitmap bitmap, CancellationToken token)
     {
@@ -64,22 +66,55 @@ internal static class TesseractEnglishOcr
                 TessMonitorDelete(monitor);
             }
 
-            nint text = TessBaseAPIGetUTF8Text(engine);
-            if (text == 0) return new Reading(string.Empty, 0);
-            try
-            {
-                return new Reading(Marshal.PtrToStringUTF8(text)?.Trim() ?? string.Empty,
-                    TessBaseAPIMeanTextConf(engine));
-            }
-            finally
-            {
-                TessDeleteText(text);
-            }
+            string text = ReadText(TessBaseAPIGetUTF8Text(engine));
+            if (text.Length == 0) return new Reading(new RecognizedText(string.Empty, []), 0);
+
+            var lines = ReadLines(engine, bitmap.Size, token);
+            return new Reading(new RecognizedText(text, lines), TessBaseAPIMeanTextConf(engine));
         }
         finally
         {
             TessBaseAPIDelete(engine);
         }
+    }
+
+    private static List<RecognizedLine> ReadLines(nint engine, Size size, CancellationToken token)
+    {
+        var lines = new List<RecognizedLine>();
+        nint iterator = TessBaseAPIGetIterator(engine);
+        if (iterator == 0) return lines;
+
+        try
+        {
+            nint page = TessResultIteratorGetPageIterator(iterator);
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                string text = ReadText(TessResultIteratorGetUTF8Text(iterator, TextLine));
+                if (text.Length == 0) continue;
+
+                var bounds = RectangleF.Empty;
+                if (TessPageIteratorBoundingBox(page, TextLine, out int left, out int top, out int right, out int bottom) != 0)
+                {
+                    bounds = new RectangleF(left / (float)size.Width, top / (float)size.Height,
+                        (right - left) / (float)size.Width, (bottom - top) / (float)size.Height);
+                }
+                lines.Add(new RecognizedLine(text, bounds));
+            }
+            while (TessResultIteratorNext(iterator, TextLine) != 0);
+            return lines;
+        }
+        finally
+        {
+            TessResultIteratorDelete(iterator);
+        }
+    }
+
+    private static string ReadText(nint text)
+    {
+        if (text == 0) return string.Empty;
+        try { return Marshal.PtrToStringUTF8(text)?.Trim() ?? string.Empty; }
+        finally { TessDeleteText(text); }
     }
 
     private static byte[] CopyGrayscalePixels(Bitmap bitmap, CancellationToken token)
@@ -160,6 +195,25 @@ internal static class TesseractEnglishOcr
 
     [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
     private static extern int TessBaseAPIMeanTextConf(nint engine);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern nint TessBaseAPIGetIterator(nint engine);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern nint TessResultIteratorGetPageIterator(nint iterator);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern nint TessResultIteratorGetUTF8Text(nint iterator, int level);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern int TessPageIteratorBoundingBox(nint iterator, int level,
+        out int left, out int top, out int right, out int bottom);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern int TessResultIteratorNext(nint iterator, int level);
+
+    [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
+    private static extern void TessResultIteratorDelete(nint iterator);
 
     [DllImport(Library, CallingConvention = Cdecl, ExactSpelling = true)]
     private static extern void TessDeleteText(nint text);

@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using QuickTranslate.Models;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
@@ -34,10 +35,11 @@ public static partial class OcrService
         public bool LowContrast => Light - Dark is >= 12 and < 155;
     }
 
-    private readonly record struct Candidate(string Text, int Ink, int Latin, int EastAsian, int SpokenScript, double Score);
+    private readonly record struct Candidate(
+        RecognizedText Recognition, int Ink, int Latin, int EastAsian, int SpokenScript, double Score);
 
     /// <summary>在内存中缩放和识别截图。</summary>
-    public static async Task<string> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken = default)
+    internal static async Task<RecognizedText> RecognizeAsync(Bitmap bitmap, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Language[] languages = GetAvailableLanguages();
@@ -46,7 +48,7 @@ public static partial class OcrService
         return await RecognizeAsync(bitmap, languages, engine, cancellationToken);
     }
 
-    private static async Task<string> RecognizeAsync(
+    private static async Task<RecognizedText> RecognizeAsync(
         Bitmap bitmap, Language[] languages, OcrEngine? engine, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -67,7 +69,7 @@ public static partial class OcrService
 
         if (windows is not { } best)
         {
-            return ReadBundledEnglish(bitmap, scale, profile, cancellationToken)?.Text
+            return ReadBundledEnglish(bitmap, scale, profile, cancellationToken)?.Recognition
                 ?? throw new OcrException("内置英文 OCR 无法启动。请重新解压或安装 QuickTranslate。");
         }
 
@@ -77,15 +79,15 @@ public static partial class OcrService
             && ReadBundledEnglish(bitmap, scale, profile, cancellationToken) is { } english
             && english.Confidence >= (hasEastAsianText ? 85 : 55))
         {
-            Candidate reading = await ScoreAsync(english.Text, japanese: false, korean: false, cancellationToken);
+            Candidate reading = await ScoreAsync(english.Recognition, japanese: false, korean: false, cancellationToken);
             if (reading.Latin > 0 && (!hasEastAsianText || reading.Ink >= best.Ink) && reading.Score > best.Score + 0.25)
             {
                 LogService.Info($"OCR：Tesseract 英文，识别 {reading.Ink} 个非空白字符");
-                return reading.Text;
+                return reading.Recognition;
             }
         }
 
-        return best.Text;
+        return best.Recognition;
     }
 
     private static TesseractEnglishOcr.Reading? ReadBundledEnglish(
@@ -187,13 +189,14 @@ public static partial class OcrService
         bool chinese = HasLanguage(language, "zh");
         bool japanese = HasLanguage(language, "ja");
         bool korean = HasLanguage(language, "ko");
-        string text = BuildText(result, chinese || japanese || korean);
-        return await ScoreAsync(text, japanese, korean, cancellationToken);
+        RecognizedText recognition = BuildRecognition(result, bitmap.PixelWidth, bitmap.PixelHeight, chinese || japanese || korean);
+        return await ScoreAsync(recognition, japanese, korean, cancellationToken);
     }
 
     private static async Task<Candidate> ScoreAsync(
-        string text, bool japanese, bool korean, CancellationToken cancellationToken)
+        RecognizedText recognition, bool japanese, bool korean, CancellationToken cancellationToken)
     {
+        string text = recognition.Text;
         int ink = 0;
         int letters = 0;
         int eastAsian = 0;
@@ -227,49 +230,48 @@ public static partial class OcrService
 
         cancellationToken.ThrowIfCancellationRequested();
         double score = letters + dictionaryLetters * 0.85 + longestScriptRun * 1.5 + (ink - letters) * 0.15;
-        return new Candidate(text, ink, latin, eastAsian, longestScriptRun, score);
+        return new Candidate(recognition, ink, latin, eastAsian, longestScriptRun, score);
     }
 
-    /// <summary>
-    /// 按包围盒把识别结果拼回文本：同一行内依据词间空隙决定要不要补空格，
-    /// 行与行之间保留换行。识别不到任何词时退回原始文本。
-    /// </summary>
-    private static string BuildText(OcrResult result, bool rebuildSpacing)
+    private static RecognizedText BuildRecognition(OcrResult result, int width, int height, bool rebuildSpacing)
     {
-        var builder = new StringBuilder();
+        var lines = new List<RecognizedLine>(result.Lines.Count);
         foreach (OcrLine line in result.Lines)
         {
-            if (builder.Length > 0) builder.Append('\n');
+            string text = (rebuildSpacing && line.Words.Count > 0 ? RebuildLineText(line.Words) : line.Text).Trim();
+            if (text.Length == 0) continue;
 
-            IReadOnlyList<OcrWord> words = line.Words;
-            if (!rebuildSpacing || words.Count == 0)
+            RectangleF bounds = RectangleF.Empty;
+            foreach (OcrWord word in line.Words)
             {
-                builder.Append(line.Text);
-                continue;
+                var box = word.BoundingRect;
+                if (box.Width <= 0 || box.Height <= 0) continue;
+                var relative = new RectangleF((float)(box.X / width), (float)(box.Y / height),
+                    (float)(box.Width / width), (float)(box.Height / height));
+                bounds = bounds.IsEmpty ? relative : RectangleF.Union(bounds, relative);
             }
-
-            for (int i = 0; i < words.Count; i++)
-            {
-                OcrWord current = words[i];
-                if (i == 0)
-                {
-                    builder.Append(current.Text);
-                    continue;
-                }
-
-                OcrWord previous = words[i - 1];
-                double gap = current.BoundingRect.X - (previous.BoundingRect.X + previous.BoundingRect.Width);
-                double height = Math.Max(previous.BoundingRect.Height, current.BoundingRect.Height);
-                if (NeedsSpace(previous.Text, current.Text, height > 0 ? gap / height : double.PositiveInfinity))
-                {
-                    builder.Append(' ');
-                }
-                builder.Append(current.Text);
-            }
+            lines.Add(new RecognizedLine(text, bounds));
         }
 
-        string text = builder.ToString().Trim();
-        return text.Length > 0 ? text : (result.Text?.Trim() ?? string.Empty);
+        string fullText = lines.Count > 0 ? string.Join('\n', lines.Select(line => line.Text)) : result.Text?.Trim() ?? string.Empty;
+        return new RecognizedText(fullText, lines);
+    }
+
+    // 中日韩文字按同一行内的词间距恢复空格。
+    private static string RebuildLineText(IReadOnlyList<OcrWord> words)
+    {
+        var builder = new StringBuilder(words[0].Text);
+        for (int i = 1; i < words.Count; i++)
+        {
+            OcrWord current = words[i];
+            OcrWord previous = words[i - 1];
+            double gap = current.BoundingRect.X - (previous.BoundingRect.X + previous.BoundingRect.Width);
+            double height = Math.Max(previous.BoundingRect.Height, current.BoundingRect.Height);
+            if (NeedsSpace(previous.Text, current.Text, height > 0 ? gap / height : double.PositiveInfinity))
+                builder.Append(' ');
+            builder.Append(current.Text);
+        }
+        return builder.ToString();
     }
 
     private static bool NeedsSpace(string previous, string current, double gapRatio)

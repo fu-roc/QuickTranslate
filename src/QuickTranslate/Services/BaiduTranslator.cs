@@ -36,6 +36,10 @@ public sealed class BaiduTranslator
 
     private readonly AppConfig _config;
 
+    private readonly record struct Segment(string Source, string Translation);
+
+    internal sealed record ScreenshotTranslation(string Text, string[]? Lines = null);
+
     public BaiduTranslator(AppConfig config) => _config = config;
 
     /// <summary>划词 / 截图 OCR 走这里：恒为「自动检测 → 设置页的目标语言」，不受主界面语种影响。</summary>
@@ -45,6 +49,36 @@ public sealed class BaiduTranslator
     /// <summary>主界面手动翻译走这里，源语言与目标语言由界面传入。</summary>
     public async Task<string> TranslateAsync(
         string text, string from, string to, CancellationToken cancellationToken = default)
+    {
+        var results = await TranslateChunksAsync(text, IdentifierNormalizer.Normalize(text), from, to,
+            preserveLines: false, cancellationToken);
+        return JoinTranslations(results);
+    }
+
+    internal async Task<ScreenshotTranslation> TranslateScreenshotAsync(
+        RecognizedText recognition, CancellationToken cancellationToken)
+    {
+        if (recognition.Lines.Count == 0 ||
+            recognition.Lines.Any(line => line.RelativeBounds.Width <= 0 || line.RelativeBounds.Height <= 0))
+        {
+            return new ScreenshotTranslation(await TranslateAsync(recognition.Text, cancellationToken));
+        }
+
+        string[] lines = recognition.Lines.Select(line => IdentifierNormalizer.Normalize(line.Text)).ToArray();
+        var results = await TranslateChunksAsync(recognition.Text, string.Join('\n', lines),
+            TranslationLanguage.Auto, _config.TargetLanguage, preserveLines: true, cancellationToken);
+        string text = JoinTranslations(results);
+
+        // 服务按换行返回分段结果，用回传原文核对，防止合并、漏行或重新分段时把译文盖到别的行。
+        Segment[] segments = results.SelectMany(result => result).ToArray();
+        if (!lines.SequenceEqual(segments.Select(segment => segment.Source.Trim())))
+            return new ScreenshotTranslation(text);
+
+        return new ScreenshotTranslation(text, segments.Select(segment => segment.Translation.Trim()).ToArray());
+    }
+
+    private async Task<List<List<Segment>>> TranslateChunksAsync(
+        string text, string queryText, string from, string to, bool preserveLines, CancellationToken cancellationToken)
     {
         if (!_config.IsConfigured)
         {
@@ -57,11 +91,7 @@ public sealed class BaiduTranslator
             throw new TranslationException("没有可翻译的文本。", TranslationErrorCategory.Service);
         }
 
-        // 下划线拼接 / 驼峰 / 全大写缩写这类程序标识符，百度会当成生造词（原样返回或漏翻）。
-        // 先还原成空格分隔的自然语言再发送；普通句子、中文、URL、代码行原样不动。
-        // 只改变发给 API 的 q，界面展示的原文仍是用户选中的字符串。
-        string queryText = IdentifierNormalizer.Normalize(text);
-        List<string> chunks = SplitByUtf8Bytes(queryText);
+        List<string> chunks = SplitByUtf8Bytes(queryText, preserveLines);
         if (chunks.Count > MaxChunks)
         {
             throw new TranslationException(
@@ -75,17 +105,14 @@ public sealed class BaiduTranslator
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TotalBudget);
 
-        string translated;
+        var translated = new List<List<Segment>>(chunks.Count);
         try
         {
-            var builder = new StringBuilder();
             foreach (string chunk in chunks)
             {
                 budget.Token.ThrowIfCancellationRequested();
-                if (builder.Length > 0) builder.AppendLine();
-                builder.Append(await TranslateChunkAsync(chunk, source, target, budget.Token));
+                translated.Add(await TranslateChunkAsync(chunk, source, target, budget.Token));
             }
-            translated = builder.ToString().TrimEnd();
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -96,18 +123,29 @@ public sealed class BaiduTranslator
                 TranslationErrorCategory.Network);
         }
 
-        if (string.IsNullOrWhiteSpace(translated))
+        if (translated.All(chunk => chunk.All(segment => string.IsNullOrWhiteSpace(segment.Translation))))
         {
             throw new TranslationException("翻译服务没有返回译文。", TranslationErrorCategory.Service);
         }
         return translated;
     }
 
+    private static string JoinTranslations(List<List<Segment>> chunks)
+    {
+        var builder = new StringBuilder();
+        foreach (var chunk in chunks)
+        {
+            if (builder.Length > 0) builder.AppendLine();
+            builder.Append(string.Join(Environment.NewLine, chunk.Select(segment => segment.Translation)).TrimEnd());
+        }
+        return builder.ToString().TrimEnd();
+    }
+
     /// <summary>
     /// 单段的送达逻辑：只有「服务端明确让你稍后再试」的错误码才退避重试，
     /// 配置类、额度类错误立刻失败，避免把用户的配额浪费在必然失败的请求上。
     /// </summary>
-    private async Task<string> TranslateChunkAsync(
+    private async Task<List<Segment>> TranslateChunkAsync(
         string query, string from, string to, CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
@@ -125,7 +163,7 @@ public sealed class BaiduTranslator
         }
     }
 
-    private async Task<string> SendChunkAsync(
+    private async Task<List<Segment>> SendChunkAsync(
         string query, string from, string to, CancellationToken cancellationToken)
     {
         string salt = Random.Shared.NextInt64(100000, 999999999).ToString(CultureInfo.InvariantCulture);
@@ -162,19 +200,24 @@ public sealed class BaiduTranslator
             throw new TranslationException("翻译服务返回了无法识别的数据格式。", TranslationErrorCategory.Service);
         }
 
-        var builder = new StringBuilder();
+        var translated = new List<Segment>();
         foreach (var item in results.EnumerateArray())
         {
-            if (item.TryGetProperty("dst", out var dst)) builder.AppendLine(dst.GetString());
+            if (!item.TryGetProperty("dst", out var dst)) continue;
+            string source = item.TryGetProperty("src", out var src) && src.ValueKind == JsonValueKind.String
+                ? src.GetString() ?? string.Empty
+                : string.Empty;
+            translated.Add(new Segment(source, dst.GetString() ?? string.Empty));
         }
-        return builder.ToString().TrimEnd();
+        return translated;
     }
 
     /// <summary>按 UTF-8 字节切分，且不切断代理对（emoji / 生僻字）。</summary>
-    private static List<string> SplitByUtf8Bytes(string text)
+    private static List<string> SplitByUtf8Bytes(string text, bool preserveLines)
     {
         var chunks = new List<string>();
-        var current = new StringBuilder();
+        int start = 0;
+        int lastNewLine = -1;
         int bytes = 0;
 
         for (int i = 0; i < text.Length;)
@@ -183,19 +226,25 @@ public sealed class BaiduTranslator
                 ? 2 : 1;
             int unitBytes = Encoding.UTF8.GetByteCount(text.AsSpan(i, length));
 
-            if (bytes + unitBytes > MaxQueryBytes && current.Length > 0)
+            if (bytes + unitBytes > MaxQueryBytes)
             {
-                chunks.Add(current.ToString());
-                current.Clear();
+                if (preserveLines && text[i] == '\n') lastNewLine = i;
+                bool splitAtNewLine = lastNewLine > start;
+                int end = splitAtNewLine ? lastNewLine : i;
+                chunks.Add(text[start..end]);
+                start = end + (splitAtNewLine ? 1 : 0);
+                i = start;
+                lastNewLine = -1;
                 bytes = 0;
+                continue;
             }
 
-            current.Append(text, i, length);
+            if (preserveLines && text[i] == '\n') lastNewLine = i;
             bytes += unitBytes;
             i += length;
         }
 
-        if (current.Length > 0) chunks.Add(current.ToString());
+        if (start < text.Length) chunks.Add(text[start..]);
         return chunks;
     }
 

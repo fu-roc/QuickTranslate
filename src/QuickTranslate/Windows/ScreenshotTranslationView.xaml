@@ -1,0 +1,31 @@
+<UserControl x:Class="QuickTranslate.Windows.ScreenshotTranslationView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             UseLayoutRounding="False" ClipToBounds="True">
+    <UserControl.Resources>
+        <SolidColorBrush x:Key="TranslationBackground" Color="#15263C" />
+    </UserControl.Resources>
+    <UserControl.ContextMenu>
+        <ContextMenu>
+            <MenuItem Header="显示译文图层" IsCheckable="True" IsChecked="True"
+                      Click="ToggleTranslation_OnClick" />
+            <MenuItem x:Name="CopyMenuItem" Header="复制全部译文" Click="CopyTranslation_OnClick" />
+        </ContextMenu>
+    </UserControl.ContextMenu>
+    <Viewbox Stretch="Fill">
+        <Grid x:Name="ScreenshotPixels" ClipToBounds="True">
+            <Image x:Name="OriginalImage" Stretch="Fill" />
+            <Grid x:Name="TranslationLayer">
+                <Canvas x:Name="TranslationLines" />
+                <Border x:Name="FullTranslationPanel" Background="{StaticResource TranslationBackground}"
+                        VerticalAlignment="Bottom" Padding="6" Visibility="Collapsed"
+                        ToolTip="{Binding Text, ElementName=FullTranslationText}">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <TextBlock x:Name="FullTranslationText" Foreground="White" TextWrapping="Wrap"
+                                   FontSize="14" Cursor="Hand" MouseLeftButtonUp="CopyTranslation_OnClick" />
+                    </ScrollViewer>
+                </Border>
+            </Grid>
+        </Grid>
+    </Viewbox>
+</UserControl>

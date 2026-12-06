@@ -1,6 +1,8 @@
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
+using QuickTranslate.Models;
 using QuickTranslate.Native;
 using QuickTranslate.Services;
 using Cursors = System.Windows.Input.Cursors;
@@ -17,6 +19,8 @@ public partial class ResultWindow : Window
     };
 
     private string? _copyText;
+    private readonly object _textPanel;
+    private ScreenshotTranslationView? _screenshot;
     private System.Drawing.Point _anchor;
     private Action? _switchAction;
     private bool _forceClose;
@@ -29,6 +33,7 @@ public partial class ResultWindow : Window
     public ResultWindow()
     {
         InitializeComponent();
+        _textPanel = Content;
         PronounceSourceButton.FeedbackChanged += message =>
         {
             PronunciationStatus.Text = message ?? string.Empty;
@@ -51,6 +56,7 @@ public partial class ResultWindow : Window
         _presenceTimer.Stop();
         if (!IsVisible) return;
         Hide();
+        ResetScreenshot();
         SetSource(null, null);
         Hidden?.Invoke();
     }
@@ -88,6 +94,35 @@ public partial class ResultWindow : Window
         SetHint("点击译文复制");
         _copyText = translated;
         ShowNearCursor();
+    }
+
+    internal void ShowScreenshot(Bitmap bitmap, System.Drawing.Rectangle bounds, RecognizedText recognition,
+        BaiduTranslator.ScreenshotTranslation translation)
+    {
+        _screenshot = new ScreenshotTranslationView(bitmap, recognition, translation);
+        SizeToContent = SizeToContent.Manual;
+        MinWidth = 0;
+        MaxWidth = double.PositiveInfinity;
+        Content = _screenshot;
+
+        // 截图和窗口都用 Win32 物理像素定位，包括副屏和负坐标。
+        var handle = new WindowInteropHelper(this).EnsureHandle();
+        NativeMethods.PositionWindow(handle, bounds);
+        if (!IsVisible) Show();
+        StartPresenceWatch();
+    }
+
+    private void ResetScreenshot()
+    {
+        if (_screenshot is null) return;
+        _screenshot.ContextMenu.IsOpen = false;
+        _screenshot = null;
+        Content = _textPanel;
+        Width = double.NaN;
+        Height = double.NaN;
+        MinWidth = 280;
+        MaxWidth = 520;
+        SizeToContent = SizeToContent.WidthAndHeight;
     }
 
     public void ShowDefinitions(string source, IReadOnlyList<string> definitions)
@@ -167,15 +202,19 @@ public partial class ResultWindow : Window
             return;
         }
 
-        bool inside = IsCursorInsideWindow();
-
         // 只处理悬浮窗出现后的完整点击。
         bool down = NativeMethods.IsLeftButtonDown();
+        if (_screenshot?.ContextMenu.IsOpen == true)
+        {
+            _lButtonWasDown = down;
+            _clickArmed = false;
+            return;
+        }
         if (!_lButtonWasDown && down) _clickArmed = true;
         if (_clickArmed && _lButtonWasDown && !down)
         {
             _clickArmed = false;
-            if (!inside)
+            if (!IsCursorInsideWindow())
             {
                 HideWindow();
                 return;
@@ -207,6 +246,7 @@ public partial class ResultWindow : Window
 
     private void ShowNearCursor()
     {
+        ResetScreenshot();
         // ShowActivated=False：只显示，不激活、不抢走正在打字的焦点。
         bool opening = !IsVisible;
         if (opening)

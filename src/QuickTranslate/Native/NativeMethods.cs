@@ -12,6 +12,8 @@ internal static class NativeMethods
     private const uint KeyeventfKeyup = 0x0002;
     private const uint InputKeyboard = 1;
     private const uint MonitorDefaultToNearest = 2;
+    private const uint SwpNoZOrder = 0x0004;
+    private const uint SwpNoActivate = 0x0010;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT
@@ -87,6 +89,15 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")]
     private static extern short GetAsyncKeyStateNative(int virtualKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+
+    public static void PositionWindow(IntPtr window, Rectangle bounds)
+    {
+        if (!SetWindowPos(window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, SwpNoZOrder | SwpNoActivate))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     public static uint ClipboardSequenceNumber => GetClipboardSequenceNumberNative();
 

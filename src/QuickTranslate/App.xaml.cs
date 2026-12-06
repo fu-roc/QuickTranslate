@@ -176,7 +176,8 @@ public partial class App : System.Windows.Application
         var rect = overlay.Selection;
         if (rect is null) return; // 用户按 Esc 主动取消，不打扰
 
-        using var bitmap = ScreenCaptureService.Capture(rect.Value);
+        var bounds = System.Drawing.Rectangle.Intersect(rect.Value, screen.Bounds);
+        using var bitmap = ScreenCaptureService.Capture(bounds);
         if (bitmap is null)
         {
             _result.ShowError("框选区域太小或超出屏幕，请重新框选。",
@@ -185,9 +186,9 @@ public partial class App : System.Windows.Application
         }
 
         _result.ShowLoading("识别文字中…");
-        string recognized = await Task.Run(() => OcrService.RecognizeAsync(bitmap, token), token);
+        RecognizedText recognized = await Task.Run(() => OcrService.RecognizeAsync(bitmap, token), token);
         token.ThrowIfCancellationRequested();
-        if (string.IsNullOrWhiteSpace(recognized))
+        if (string.IsNullOrWhiteSpace(recognized.Text))
         {
             _result.ShowError("OCR 没有识别到文字，试试框得更准一点或换更清晰的区域。",
                 "改用取词翻译", () => RunChainLater(TakeWordHotkeyId));
@@ -195,7 +196,9 @@ public partial class App : System.Windows.Application
         }
 
         _result.ShowLoading("翻译中…");
-        await ShowTranslationAsync(recognized, _translator, token);
+        var translation = await _translator.TranslateScreenshotAsync(recognized, token);
+        token.ThrowIfCancellationRequested();
+        _result.ShowScreenshot(bitmap, bounds, recognized, translation);
     }
 
     private async Task ShowTranslationAsync(
