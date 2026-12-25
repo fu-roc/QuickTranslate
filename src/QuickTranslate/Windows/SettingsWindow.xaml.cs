@@ -44,20 +44,22 @@ public partial class SettingsWindow : Window
 
         if (focusTranslationService)
         {
-            Loaded += (_, _) =>
-            {
-                bool needsSecret = !string.IsNullOrWhiteSpace(AppIdBox.Text)
-                    && string.IsNullOrWhiteSpace(SecretBox.Password);
-                FrameworkElement field = needsSecret ? SecretBox : AppIdBox;
-                field.BringIntoView();
-                field.Focus();
-            };
+            Loaded += (_, _) => FocusTranslationService();
         }
 
         if (LanguageBox.SelectedItem is null)
         {
             SetStatus($"配置里的目标语言「{config.TargetLanguage}」不在列表中，保存时会回到「简体中文」。", isError: true);
         }
+    }
+
+    public void FocusTranslationService()
+    {
+        bool needsSecret = !string.IsNullOrWhiteSpace(AppIdBox.Text)
+            && string.IsNullOrWhiteSpace(SecretBox.Password);
+        FrameworkElement field = needsSecret ? SecretBox : AppIdBox;
+        field.BringIntoView();
+        field.Focus();
     }
 
     private void Record_OnClick(object sender, RoutedEventArgs e)

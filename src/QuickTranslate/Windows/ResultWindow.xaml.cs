@@ -247,27 +247,59 @@ public partial class ResultWindow : Window
     private void ShowNearCursor()
     {
         ResetScreenshot();
-        // ShowActivated=False：只显示，不激活、不抢走正在打字的焦点。
-        bool opening = !IsVisible;
-        if (opening)
-        {
-            _anchor = NativeMethods.GetCursorPosition();
-            Show();
-        }
-        UpdateLayout();
-
         // 翻译完成时沿用最初的锚点，避免用户点发音后悬浮窗追着鼠标跳动。
+        bool opening = !IsVisible;
+        if (opening) _anchor = NativeMethods.GetCursorPosition();
+
         var cursor = _anchor;
         double scale = NativeMethods.GetMonitorScale(cursor);
         var screen = System.Windows.Forms.Screen.FromPoint(cursor);
-        double left = cursor.X / scale + 16;
-        double top = cursor.Y / scale + 16;
-        double maxLeft = screen.Bounds.Right / scale - ActualWidth - 12;
-        double maxTop = screen.Bounds.Bottom / scale - ActualHeight - 12;
-        Left = Math.Min(left, Math.Max(screen.Bounds.Left / scale + 12, maxLeft));
-        Top = Math.Min(top, Math.Max(screen.Bounds.Top / scale + 12, maxTop));
+        var handle = new WindowInteropHelper(this).EnsureHandle();
+        int offsetPx = (int)Math.Round(16 * scale);
+        int marginPx = (int)Math.Round(12 * scale);
 
-        if (opening) StartPresenceWatch();
+        void PositionNearCursor()
+        {
+            var size = NativeMethods.GetWindowSize(handle);
+            int widthPx = size.Width > 0 ? size.Width : (int)Math.Round(ActualWidth * scale);
+            int heightPx = size.Height > 0 ? size.Height : (int)Math.Round(ActualHeight * scale);
+            int minX = screen.Bounds.Left + marginPx;
+            int minY = screen.Bounds.Top + marginPx;
+            int maxX = Math.Max(minX, screen.Bounds.Right - marginPx - widthPx);
+            int maxY = Math.Max(minY, screen.Bounds.Bottom - marginPx - heightPx);
+            int x = Math.Clamp(cursor.X + offsetPx, minX, maxX);
+            int y = Math.Clamp(cursor.Y + offsetPx, minY, maxY);
+            NativeMethods.MoveWindow(handle, x, y);
+        }
+
+        if (opening)
+        {
+            // ShowActivated=False：只显示，不激活、不抢走正在打字的焦点。
+            // 先把隐藏窗口移入目标显示器以匹配 DPI，再透明完成显示与布局，消除二次弹出闪跳。
+            int preX = Math.Clamp(cursor.X + offsetPx, screen.Bounds.Left, Math.Max(screen.Bounds.Left, screen.Bounds.Right - 1));
+            int preY = Math.Clamp(cursor.Y + offsetPx, screen.Bounds.Top, Math.Max(screen.Bounds.Top, screen.Bounds.Bottom - 1));
+            NativeMethods.MoveWindow(handle, preX, preY);
+            Opacity = 0;
+            try
+            {
+                Show();
+                UpdateLayout();
+                PositionNearCursor();
+                // 若显示后发生 DPI 切换导致物理尺寸变化，再校正一次。
+                UpdateLayout();
+                PositionNearCursor();
+            }
+            finally
+            {
+                Opacity = 1;
+            }
+            StartPresenceWatch();
+        }
+        else
+        {
+            UpdateLayout();
+            PositionNearCursor();
+        }
     }
 
     private void ResultBorder_OnMouseLeftButtonUp(object sender, MouseButtonEventArgs e)

@@ -20,9 +20,11 @@ public partial class App : System.Windows.Application
     private TrayService _tray = null!;
     private ResultWindow _result = null!;
     private MainWindow? _mainWindow;
+    private SettingsWindow? _settingsWindow;
     private UpdateWindow? _updateWindow;
     private BaiduTranslator _translator = null!;
     private CancellationTokenSource? _chainCts;
+    private bool _exiting;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -168,9 +170,12 @@ public partial class App : System.Windows.Application
     {
         var cursor = NativeMethods.GetCursorPosition();
         var screen = System.Windows.Forms.Screen.FromPoint(cursor);
-        double scale = NativeMethods.GetMonitorScale(cursor);
-        var overlay = new SelectionOverlayWindow(screen.Bounds, scale);
-        overlay.ShowDialog();
+        var overlay = new SelectionOverlayWindow(screen.Bounds);
+        token.ThrowIfCancellationRequested();
+        using (token.Register(() => Dispatcher.BeginInvoke(overlay.Cancel)))
+        {
+            overlay.ShowDialog();
+        }
 
         token.ThrowIfCancellationRequested();
         var rect = overlay.Selection;
@@ -254,20 +259,36 @@ public partial class App : System.Windows.Application
 
     private void OpenSettings(bool focusTranslationService = false)
     {
+        if (_exiting) return;
+        if (_settingsWindow is { } existing)
+        {
+            if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+            try { existing.Activate(); }
+            catch (Exception ex) { LogService.Warn("激活设置窗口失败", ex); }
+            if (focusTranslationService) existing.FocusTranslationService();
+            return;
+        }
+
         _result.HideWindow();
         CancelCurrentChain();
 
         // 录制期间由设置窗口接收按键。
         _hotkeys.UnregisterAll();
+        var settings = new SettingsWindow(_config, focusTranslationService)
+        {
+            ApplyConfig = ApplyConfig,
+            CheckForUpdates = ShowUpdateWindow,
+        };
+        _settingsWindow = settings;
         try
         {
-            new SettingsWindow(_config, focusTranslationService)
-            {
-                ApplyConfig = ApplyConfig,
-                CheckForUpdates = ShowUpdateWindow,
-            }.ShowDialog();
+            settings.ShowDialog();
         }
-        finally { RegisterHotkeys(); }
+        finally
+        {
+            _settingsWindow = null;
+            if (!_exiting) RegisterHotkeys();
+        }
     }
 
     private string? ApplyConfig(AppConfig config, bool autoStart)
@@ -335,7 +356,10 @@ public partial class App : System.Windows.Application
 
     private void ExitApplication()
     {
+        _exiting = true;
         CancelCurrentChain();
+        _settingsWindow?.Close();
+        _updateWindow?.Close();
         _result.ForceClose();
         // 主窗口的 Closing 默认会 Cancel 并隐藏，退出时必须先放行，否则 Shutdown 会被挡住
         _mainWindow?.ForceClose();

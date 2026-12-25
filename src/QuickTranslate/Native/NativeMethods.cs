@@ -12,6 +12,8 @@ internal static class NativeMethods
     private const uint KeyeventfKeyup = 0x0002;
     private const uint InputKeyboard = 1;
     private const uint MonitorDefaultToNearest = 2;
+    private const uint ModNoRepeat = 0x4000;
+    private const uint SwpNoSize = 0x0001;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
 
@@ -20,6 +22,15 @@ internal static class NativeMethods
     {
         public int X;
         public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -84,6 +95,12 @@ internal static class NativeMethods
     [DllImport("shcore.dll", EntryPoint = "GetDpiForMonitor")]
     private static extern int GetDpiForMonitorNative(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
     [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
     private static extern uint SendInputNative(uint nInputs, INPUT[] pInputs, int cbSize);
 
@@ -95,14 +112,43 @@ internal static class NativeMethods
 
     public static void PositionWindow(IntPtr window, Rectangle bounds)
     {
+        uint dpiBefore = GetDpiForWindow(window);
         if (!SetWindowPos(window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, SwpNoZOrder | SwpNoActivate))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        // 跨不同 DPI 显示器时会触发 WM_DPICHANGED，WPF 可能改写窗口矩形，再校正一次到精确物理像素。
+        uint dpiAfter = GetDpiForWindow(window);
+        if (dpiAfter != 0 && dpiAfter != dpiBefore &&
+            !SetWindowPos(window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, SwpNoZOrder | SwpNoActivate))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
     }
+
+    public static void MoveWindow(IntPtr window, int x, int y)
+    {
+        uint flags = SwpNoSize | SwpNoZOrder | SwpNoActivate;
+        uint dpiBefore = GetDpiForWindow(window);
+        if (!SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, flags))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        uint dpiAfter = GetDpiForWindow(window);
+        if (dpiAfter != 0 && dpiAfter != dpiBefore &&
+            !SetWindowPos(window, IntPtr.Zero, x, y, 0, 0, flags))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    public static Size GetWindowSize(IntPtr window) =>
+        GetWindowRect(window, out RECT rect)
+            ? new Size(Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top))
+            : Size.Empty;
 
     public static uint ClipboardSequenceNumber => GetClipboardSequenceNumberNative();
 
     public static bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk) =>
-        RegisterHotKeyNative(hWnd, id, modifiers, vk);
+        RegisterHotKeyNative(hWnd, id, modifiers | ModNoRepeat, vk);
 
     public static void UnregisterHotKey(IntPtr hWnd, int id) =>
         UnregisterHotKeyNative(hWnd, id);

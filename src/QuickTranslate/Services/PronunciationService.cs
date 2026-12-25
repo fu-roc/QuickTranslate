@@ -1,5 +1,11 @@
-using System.Speech.Synthesis;
 using System.Text;
+using Windows.Foundation;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Media.SpeechSynthesis;
+using SapiSpeechSynthesizer = System.Speech.Synthesis.SpeechSynthesizer;
+using WinRtMediaPlayer = Windows.Media.Playback.MediaPlayer;
+using WinRtSpeechSynthesizer = Windows.Media.SpeechSynthesis.SpeechSynthesizer;
 
 namespace QuickTranslate.Services;
 
@@ -24,7 +30,8 @@ internal static class PronunciationService
     public static async Task<string?> SpeakEnglishAsync(string text, CancellationToken cancellationToken)
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _activeRequest?.Cancel();
+        try { _activeRequest?.Cancel(); }
+        catch (ObjectDisposedException) { }
         _activeRequest = request;
         try
         {
@@ -55,7 +62,99 @@ internal static class PronunciationService
 
     private static async Task<string?> PlayAsync(string text, CancellationToken token)
     {
-        using var synthesizer = new SpeechSynthesizer();
+        if (FindOneCoreEnglishVoice() is { } voice)
+        {
+            try
+            {
+                await PlayOneCoreAsync(text, voice, token);
+                return null;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"OneCore 英语发音失败，回退 SAPI 5：{ex.GetType().Name} ({ex.HResult:X8})");
+            }
+        }
+
+        return await PlaySapiAsync(text, token);
+    }
+
+    private static VoiceInformation? FindOneCoreEnglishVoice()
+    {
+        try
+        {
+            var englishVoices = WinRtSpeechSynthesizer.AllVoices
+                .Where(voice => IsEnglishLanguage(voice.Language))
+                .ToArray();
+            if (englishVoices.Length == 0) return null;
+
+            string defaultId = WinRtSpeechSynthesizer.DefaultVoice.Id;
+            return englishVoices.FirstOrDefault(voice => voice.Id == defaultId)
+                ?? englishVoices.FirstOrDefault(voice => voice.Language.Equals("en-US", StringComparison.OrdinalIgnoreCase))
+                ?? englishVoices[0];
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"读取 OneCore 语音列表失败，回退 SAPI 5：{ex.GetType().Name} ({ex.HResult:X8})");
+            return null;
+        }
+    }
+
+    private static bool IsEnglishLanguage(string language) =>
+        language.Equals("en", StringComparison.OrdinalIgnoreCase) ||
+        language.StartsWith("en-", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task PlayOneCoreAsync(string text, VoiceInformation voice, CancellationToken token)
+    {
+        using var synthesizer = new WinRtSpeechSynthesizer { Voice = voice };
+        using SpeechSynthesisStream stream = await synthesizer.SynthesizeTextToStreamAsync(text).AsTask(token);
+        token.ThrowIfCancellationRequested();
+
+        // 声明顺序保证释放顺序为 player → source → stream → synthesizer。
+        using var source = MediaSource.CreateFromStream(stream, stream.ContentType);
+        using var player = new WinRtMediaPlayer();
+        player.CommandManager.IsEnabled = false;
+
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        TypedEventHandler<WinRtMediaPlayer, object> onEnded = (_, _) => ended.TrySetResult();
+        TypedEventHandler<WinRtMediaPlayer, MediaPlayerFailedEventArgs> onFailed = (_, args) =>
+            ended.TrySetException(args.ExtendedErrorCode ?? new InvalidOperationException(args.ErrorMessage));
+
+        player.MediaEnded += onEnded;
+        player.MediaFailed += onFailed;
+        try
+        {
+            using var registration = token.Register(() =>
+            {
+                try { player.Pause(); }
+                catch (Exception) { }
+                ended.TrySetCanceled(token);
+            });
+
+            token.ThrowIfCancellationRequested();
+            player.Source = source;
+            player.Play();
+            await ended.Task;
+        }
+        finally
+        {
+            player.MediaEnded -= onEnded;
+            player.MediaFailed -= onFailed;
+            try
+            {
+                player.Pause();
+                player.Source = null;
+            }
+            catch (Exception) { }
+        }
+    }
+
+    private static async Task<string?> PlaySapiAsync(string text, CancellationToken token)
+    {
+        using var synthesizer = new SapiSpeechSynthesizer();
         var englishVoices = synthesizer.GetInstalledVoices()
             .Where(voice => voice.Enabled && voice.VoiceInfo.Culture.TwoLetterISOLanguageName == "en")
             .Select(voice => voice.VoiceInfo)
@@ -87,6 +186,9 @@ internal static class PronunciationService
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             synthesizer.SpeakAsyncCancelAll();
+            // 等 SAPI 异步取消回调收尾后再释放 SpeechSynthesizer，避免销毁竞态。
+            try { await completed.Task.WaitAsync(TimeSpan.FromSeconds(1)); }
+            catch (Exception) { }
             throw;
         }
         return null;

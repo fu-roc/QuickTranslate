@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -25,11 +26,14 @@ public sealed class BaiduTranslator
     /// 整条翻译链路的总预算。长文本分段时单靠 HttpClient.Timeout 不够：
     /// 每段各自 10 秒，8 段就能把界面卡住 80 秒，期间再按热键只会看到「取消」。
     /// </summary>
-    private static readonly TimeSpan TotalBudget = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan TotalBudget = TimeSpan.FromSeconds(25);
 
-    private const int MaxAttempts = 2;
+    private const int MaxAttempts = 3;
 
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(350);
+
+    /// <summary>百度个人/标准版默认限频 1 QPS，退避留出 100ms 抖动余量。</summary>
+    private static readonly TimeSpan RateLimitInterval = TimeSpan.FromMilliseconds(1100);
 
     /// <summary>服务端明确要求「稍后再试」的错误码，值得退避重试一次，不要直接甩给用户。</summary>
     private static readonly HashSet<string> RetryableCodes = ["54003", "52001", "52002"];
@@ -106,12 +110,23 @@ public sealed class BaiduTranslator
         budget.CancelAfter(TotalBudget);
 
         var translated = new List<List<Segment>>(chunks.Count);
+        bool paceRequests = false;
+        long lastAttemptTimestamp = 0;
         try
         {
             foreach (string chunk in chunks)
             {
                 budget.Token.ThrowIfCancellationRequested();
-                translated.Add(await TranslateChunkAsync(chunk, source, target, budget.Token));
+                if (paceRequests && lastAttemptTimestamp != 0)
+                {
+                    TimeSpan remaining = RateLimitInterval - Stopwatch.GetElapsedTime(lastAttemptTimestamp);
+                    if (remaining > TimeSpan.Zero) await Task.Delay(remaining, budget.Token);
+                }
+
+                var (segments, hitRateLimit, sentAt) = await TranslateChunkAsync(chunk, source, target, budget.Token);
+                translated.Add(segments);
+                if (hitRateLimit) paceRequests = true;
+                lastAttemptTimestamp = sentAt;
             }
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -145,20 +160,25 @@ public sealed class BaiduTranslator
     /// 单段的送达逻辑：只有「服务端明确让你稍后再试」的错误码才退避重试，
     /// 配置类、额度类错误立刻失败，避免把用户的配额浪费在必然失败的请求上。
     /// </summary>
-    private async Task<List<Segment>> TranslateChunkAsync(
+    private async Task<(List<Segment> Segments, bool HitRateLimit, long LastSentTimestamp)> TranslateChunkAsync(
         string query, string from, string to, CancellationToken cancellationToken)
     {
+        bool hitRateLimit = false;
         for (int attempt = 1; ; attempt++)
         {
+            long sentAt = Stopwatch.GetTimestamp();
             try
             {
-                return await SendChunkAsync(query, from, to, cancellationToken);
+                return (await SendChunkAsync(query, from, to, cancellationToken), hitRateLimit, sentAt);
             }
             catch (TranslationException ex)
                 when (attempt < MaxAttempts && ex.Code is not null && RetryableCodes.Contains(ex.Code))
             {
-                LogService.Info($"翻译第 {attempt} 次尝试返回 {ex.Code}，{RetryDelay.TotalMilliseconds:0}ms 后重试");
-                await Task.Delay(RetryDelay, cancellationToken);
+                bool isRateLimit = ex.Code == "54003";
+                if (isRateLimit) hitRateLimit = true;
+                TimeSpan delay = isRateLimit ? RateLimitInterval : RetryDelay * attempt;
+                LogService.Info($"翻译第 {attempt} 次尝试返回 {ex.Code}，{delay.TotalMilliseconds:0}ms 后重试");
+                await Task.Delay(delay, cancellationToken);
             }
         }
     }
