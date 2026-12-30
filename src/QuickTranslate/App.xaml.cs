@@ -24,6 +24,7 @@ public partial class App : System.Windows.Application
     private UpdateWindow? _updateWindow;
     private BaiduTranslator _translator = null!;
     private CancellationTokenSource? _chainCts;
+    private bool _showingMainWindow;
     private bool _exiting;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -48,7 +49,11 @@ public partial class App : System.Windows.Application
         _result.Hidden += CancelCurrentChain;
         _hotkeys = new HotkeyService();
         _hotkeys.HotkeyPressed += OnHotkeyPressed;
-        _tray = new TrayService(ShowMainWindow, () => OpenSettings(), ShowUpdateWindow, ExitApplication);
+        _tray = new TrayService(
+            () => InvokeFromTray(ShowMainWindow),
+            () => InvokeFromTray(() => OpenSettings()),
+            () => InvokeFromTray(ShowUpdateWindow),
+            () => InvokeFromTray(ExitApplication));
 
         bool hotkeysRegistered = RegisterHotkeys();
         CheckAutoStart();
@@ -61,6 +66,13 @@ public partial class App : System.Windows.Application
     private void InstallExceptionHooks()
     {
         DispatcherUnhandledException += OnDispatcherUnhandledException;
+        System.Windows.Forms.Application.SetUnhandledExceptionMode(System.Windows.Forms.UnhandledExceptionMode.CatchException);
+        System.Windows.Forms.Application.ThreadException += (_, args) =>
+        {
+            LogService.Error("WinForms UI 线程未处理异常", args.Exception);
+            try { _tray?.Notify("程序遇到意外错误，已写入日志"); }
+            catch (Exception) { /* 通知失败不影响已记录的日志 */ }
+        };
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             LogService.Error("AppDomain 未处理异常", args.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, args) =>
@@ -68,6 +80,12 @@ public partial class App : System.Windows.Application
             LogService.Error("未观察的任务异常", args.Exception);
             args.SetObserved();
         };
+    }
+
+    private void InvokeFromTray(Action action)
+    {
+        if (_exiting) return;
+        Dispatcher.BeginInvoke(action);
     }
 
     private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
@@ -230,15 +248,24 @@ public partial class App : System.Windows.Application
 
     private void ShowMainWindow()
     {
-        _mainWindow ??= new MainWindow(_config)
+        if (_exiting || _showingMainWindow) return;
+        _showingMainWindow = true;
+        try
         {
-            TranslateAsync = (text, from, to, token) => _translator.TranslateAsync(text, from, to, token),
-            SaveLanguage = SaveMainWindowLanguage,
-            OpenSettings = OpenSettings,
-        };
-        if (!_mainWindow.IsVisible) _mainWindow.Show();
-        try { _mainWindow.Activate(); }
-        catch (Exception ex) { LogService.Warn("激活主界面失败", ex); }
+            _mainWindow ??= new MainWindow(_config)
+            {
+                TranslateAsync = (text, from, to, token) => _translator.TranslateAsync(text, from, to, token),
+                SaveLanguage = SaveMainWindowLanguage,
+                OpenSettings = OpenSettings,
+            };
+            if (!_mainWindow.IsVisible) _mainWindow.Show();
+            try { _mainWindow.Activate(); }
+            catch (Exception ex) { LogService.Warn("激活主界面失败", ex); }
+        }
+        finally
+        {
+            _showingMainWindow = false;
+        }
     }
 
     private string? SaveMainWindowLanguage(string from, string to)

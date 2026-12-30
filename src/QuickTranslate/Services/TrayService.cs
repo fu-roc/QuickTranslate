@@ -21,7 +21,6 @@ public sealed class TrayService : IDisposable
             ContextMenuStrip = _menu,
         };
         _icon.MouseClick += OpenFromTray;
-        _icon.MouseDoubleClick += OpenFromTray;
 
         void OpenFromTray(object? sender, MouseEventArgs args)
         {
