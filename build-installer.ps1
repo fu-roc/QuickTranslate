@@ -29,7 +29,8 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Source exe not f
 
 if (-not $Version) {
     $csproj = Join-Path $root 'src\QuickTranslate\QuickTranslate.csproj'
-    $Version = ([xml](Get-Content -LiteralPath $csproj -Raw -Encoding UTF8)).Project.PropertyGroup.Version
+    $xml = [xml](Get-Content -LiteralPath $csproj -Raw -Encoding UTF8)
+    $Version = @($xml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ }) | Select-Object -First 1
     if (-not $Version) { throw "No <Version> found in $csproj" }
 }
 if (-not $OutputDir) { $OutputDir = Join-Path $root 'artifacts\installers' }

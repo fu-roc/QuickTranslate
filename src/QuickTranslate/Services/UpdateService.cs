@@ -1,6 +1,6 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text.Json;
 
 namespace QuickTranslate.Services;
@@ -21,6 +21,7 @@ public sealed record UpdateCheckResult(
     string? Notes = null)
 {
     public string? InstallerName { get; init; }
+    public string? InstallerUrl { get; init; }
 }
 
 public static class UpdateService
@@ -33,6 +34,8 @@ public static class UpdateService
     private const int NotesMaxChars = 900;
 
     private static readonly HttpClient Client = CreateClient();
+    private static readonly HttpClient RedirectProbeClient = CreateRedirectProbeClient();
+    private static readonly HttpClient DownloadClient = CreateDownloadClient();
 
     private static HttpClient CreateClient()
     {
@@ -41,9 +44,30 @@ public static class UpdateService
         client.DefaultRequestHeaders.UserAgent.ParseAdd($"QuickTranslate/{AppVersion.Display}");
         client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         client.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
-        client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true };
         return client;
     }
+
+    private static HttpClient CreateRedirectProbeClient()
+    {
+        var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"QuickTranslate/{AppVersion.Display}");
+        return client;
+    }
+
+    private static HttpClient CreateDownloadClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"QuickTranslate/{AppVersion.Display}");
+        return client;
+    }
+
+    public static string ExpectedInstallerName(Version version) =>
+        AppVersion.IsSelfContained
+            ? $"QuickTranslate-{Format(version)}-win-x64-setup.exe"
+            : $"QuickTranslate-{Format(version)}-win-x64-setup-requires-dotnet10.exe";
+
+    public static string CurrentEditionLabel =>
+        AppVersion.IsSelfContained ? "推荐版（内置 .NET 10）" : "轻量版（依赖系统 .NET 10）";
 
     public static async Task<UpdateCheckResult> CheckAsync(CancellationToken token)
     {
@@ -58,8 +82,8 @@ public static class UpdateService
 
             if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
             {
-                return Failed(current,
-                    "GitHub 暂时限制了本次请求（未登录的接口每小时有次数上限），请稍后再试，或直接打开发布页面查看。");
+                LogService.Warn($"检查更新：GitHub API 返回 {(int)response.StatusCode}，改用网页重定向检测");
+                return await CheckViaRedirectAsync(current, budget.Token).ConfigureAwait(false);
             }
             if (!response.IsSuccessStatusCode)
             {
@@ -126,8 +150,8 @@ public static class UpdateService
         }
 
         string message = $"发现新版本 {Format(latest)}，当前是 {Format(current)}。";
-        string? installer = FindInstallerName(root);
-        if (installer is not null) message += $" 发布页里有系统级安装包 {installer}。";
+        var (installer, installerUrl) = FindInstaller(root, latest);
+        if (installer is not null) message += $" 已自动匹配当前{CurrentEditionLabel}安装包。";
 
         return new UpdateCheckResult(
             UpdateStatus.Available,
@@ -135,7 +159,135 @@ public static class UpdateService
             current, latest, url, notes)
         {
             InstallerName = installer,
+            InstallerUrl = installerUrl,
         };
+    }
+
+    private static async Task<UpdateCheckResult> CheckViaRedirectAsync(Version current, CancellationToken token)
+    {
+        current = Normalize(current);
+        using var response = await RedirectProbeClient
+            .GetAsync(ReleasesPageUrl, HttpCompletionOption.ResponseHeadersRead, token)
+            .ConfigureAwait(false);
+
+        Uri? location = response.Headers.Location;
+        if (location is null)
+        {
+            return Failed(current,
+                "GitHub 暂时限制了本次请求（未登录的接口每小时有次数上限），请稍后再试，或直接打开发布页面查看。");
+        }
+
+        string path = location.IsAbsoluteUri ? location.AbsolutePath : location.OriginalString;
+        const string marker = "/releases/tag/";
+        int index = path.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (index < 0)
+        {
+            return Failed(current, "检查更新失败：未能从 GitHub 发布地址识别最新版本号，请直接打开发布页面查看。");
+        }
+
+        string tag = Uri.UnescapeDataString(path[(index + marker.Length)..]).Trim('/');
+        if (!TryParseTag(tag, out Version latest))
+        {
+            return Failed(current, "检查更新失败：GitHub 上的版本号格式无法识别，请直接打开发布页面查看。");
+        }
+
+        string releaseUrl = $"https://github.com/{Repository}/releases/tag/{Uri.EscapeDataString(tag)}";
+        if (latest.CompareTo(current) <= 0)
+        {
+            return new UpdateCheckResult(
+                UpdateStatus.UpToDate,
+                $"已是最新版本（当前 {Format(current)}）。",
+                current, latest, releaseUrl);
+        }
+
+        string installer = ExpectedInstallerName(latest);
+        string installerUrl =
+            $"https://github.com/{Repository}/releases/download/{Uri.EscapeDataString(tag)}/{Uri.EscapeDataString(installer)}";
+        return new UpdateCheckResult(
+            UpdateStatus.Available,
+            $"发现新版本 {Format(latest)}，当前是 {Format(current)}。已自动匹配当前{CurrentEditionLabel}安装包（API 受限，暂未拉取发布说明）。",
+            current, latest, releaseUrl)
+        {
+            InstallerName = installer,
+            InstallerUrl = installerUrl,
+        };
+    }
+
+    public static bool IsSafeGitHubUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) &&
+        uri.Scheme == Uri.UriSchemeHttps &&
+        uri.IsDefaultPort &&
+        string.IsNullOrEmpty(uri.UserInfo) &&
+        (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase));
+
+    public static async Task<string> DownloadInstallerAsync(
+        string downloadUrl,
+        string fileName,
+        IProgress<(long Received, long? Total)> progress,
+        CancellationToken token)
+    {
+        if (!IsSafeGitHubUrl(downloadUrl))
+        {
+            throw new InvalidOperationException("下载地址不是受信任的 GitHub HTTPS 链接。");
+        }
+
+        string safeName = Path.GetFileName(fileName);
+        if (string.IsNullOrWhiteSpace(safeName) || !safeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("安装包文件名无效。");
+        }
+
+        string targetDir = Path.Combine(Path.GetTempPath(), "QuickTranslate-Updates");
+        Directory.CreateDirectory(targetDir);
+        string finalPath = Path.Combine(targetDir, safeName);
+        string tempPath = finalPath + ".part";
+
+        using var response = await DownloadClient
+            .GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, token)
+            .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        long? total = response.Content.Headers.ContentLength;
+        long received = 0;
+        long lastReportTicks = Environment.TickCount64;
+        progress.Report((0, total));
+
+        try
+        {
+            await using (var remote = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false))
+            await using (var local = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await remote.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                {
+                    await local.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    received += read;
+                    long now = Environment.TickCount64;
+                    if (now - lastReportTicks >= 80)
+                    {
+                        lastReportTicks = now;
+                        progress.Report((received, total));
+                    }
+                }
+            }
+
+            if (total is > 0 && received != total.Value)
+            {
+                throw new IOException($"安装包下载不完整：期望 {total.Value} 字节，实际 {received} 字节。");
+            }
+
+            progress.Report((received, total));
+            File.Move(tempPath, finalPath, overwrite: true);
+            return finalPath;
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+            catch (IOException) { }
+            throw;
+        }
     }
 
     /// <summary>将发布标签中的版本号转换为四段版本。</summary>
@@ -199,21 +351,34 @@ public static class UpdateService
     private static Version Normalize(Version version) =>
         new(version.Major, version.Minor, Math.Max(version.Build, 0), Math.Max(version.Revision, 0));
 
-    private static string? FindInstallerName(JsonElement root)
+    private static (string? Name, string? Url) FindInstaller(JsonElement root, Version version)
     {
         if (!root.TryGetProperty("assets", out JsonElement assets) ||
-            assets.ValueKind != JsonValueKind.Array) return null;
+            assets.ValueKind != JsonValueKind.Array) return (null, null);
+
+        string expected = ExpectedInstallerName(version);
+        (string? Name, string? Url) fallback = (null, null);
 
         foreach (JsonElement asset in assets.EnumerateArray())
         {
             string name = GetString(asset, "name");
-            if (name.Contains("setup", StringComparison.OrdinalIgnoreCase) &&
-                name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            string url = GetString(asset, "browser_download_url");
+            if (string.IsNullOrEmpty(name) || !IsSafeGitHubUrl(url)) continue;
+
+            if (string.Equals(name, expected, StringComparison.OrdinalIgnoreCase))
             {
-                return name;
+                return (name, url);
+            }
+
+            bool isSetup = name.Contains("setup", StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+            bool isLightweight = name.Contains("requires-dotnet", StringComparison.OrdinalIgnoreCase);
+            if (isSetup && isLightweight != AppVersion.IsSelfContained && fallback.Name is null)
+            {
+                fallback = (name, url);
             }
         }
-        return null;
+        return fallback;
     }
 
     private static string GetString(JsonElement element, string property) =>

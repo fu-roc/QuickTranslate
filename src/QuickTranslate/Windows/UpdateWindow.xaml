@@ -63,6 +63,11 @@
                         </StackPanel>
                     </Grid>
                 </Border>
+                <StackPanel x:Name="DownloadProgressPanel" Margin="0,12,0,0" Visibility="Collapsed">
+                    <ProgressBar x:Name="DownloadProgressBar" Height="6" Minimum="0" Maximum="100" />
+                    <TextBlock x:Name="DownloadProgressText" FontSize="12" Margin="0,5,0,0"
+                               Foreground="{StaticResource MutedBrush}" AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
             </StackPanel>
         </Border>
 
@@ -89,7 +94,9 @@
             <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button Content="关闭" MinWidth="62" Style="{StaticResource ActionButton}"
                         Click="Close_OnClick" />
-                <Button x:Name="DownloadButton" Content="打开下载页面" MinWidth="106" Margin="8,0,0,0"
+                <Button x:Name="ReleasePageButton" Content="发布页" MinWidth="68" Margin="8,0,0,0"
+                        Style="{StaticResource ActionButton}" Visibility="Collapsed" Click="ReleasePage_OnClick" />
+                <Button x:Name="DownloadButton" Content="打开下载页面" MinWidth="96" Margin="8,0,0,0"
                         Style="{StaticResource ActionButton}" Visibility="Collapsed" Click="Download_OnClick" />
                 <Button x:Name="RetryButton" Content="重试" MinWidth="62" Margin="8,0,0,0"
                         Style="{StaticResource PrimaryButton}" Visibility="Collapsed" Click="Retry_OnClick" />

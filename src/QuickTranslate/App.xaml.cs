@@ -373,7 +373,7 @@ public partial class App : System.Windows.Application
     {
         if (_updateWindow is null)
         {
-            _updateWindow = new UpdateWindow();
+            _updateWindow = new UpdateWindow { RequestExit = ExitApplication };
             _updateWindow.Closed += (_, _) => _updateWindow = null;
             _updateWindow.Show();
         }
